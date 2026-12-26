@@ -6,6 +6,7 @@ import { ensureEnv } from './_loadEnv.js';
 import { renderConfirmationHtml, renderConfirmationSubject, renderConfirmationText } from './_confirmationTemplate.js';
 import { renderTicketHtml, generateReference, todayFormatted } from './_emailTemplate.js';
 import { checkRateLimit, verifyTurnstile } from './_security.js';
+import { saveUndelivered } from './_undelivered.js';
 import {
   CABIN_OPTIONS,
   CONTACT_PREFERENCE_OPTIONS,
@@ -324,7 +325,8 @@ export default async function handler(req, res) {
     // The reference is in the subject of the refused message, so the request can be found
     // in Resend's Logs. No traveler details are written to the runtime log.
     const reason = sanitizeLogError(advisorError);
-    console.error('Advisor notification failed:', { reference: meta.reference, ...reason });
+    const saved = await saveUndelivered(fields, meta);
+    console.error('Advisor notification failed:', { reference: meta.reference, saved, ...reason });
     await sendFailureAlert(resend, meta.reference, reason);
     return res.status(502).json({
       error: 'The request could not be delivered. Your entries have been kept; please try again or contact Derek directly.',

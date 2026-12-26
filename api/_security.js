@@ -6,18 +6,15 @@ globalThis.__derekQuoteRateBuckets = FALLBACK_BUCKETS;
 
 let cachedRedis = null;
 
-function getRedis() {
-  if (cachedRedis !== null) return cachedRedis;
+export function getRedis() {
+  if (cachedRedis) return cachedRedis;
   const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
-  if (!url || !token) {
-    cachedRedis = false;
-    return cachedRedis;
-  }
+  if (!url || !token) return null;
   try {
     cachedRedis = new Redis({ url, token });
   } catch {
-    cachedRedis = false;
+    return null;
   }
   return cachedRedis;
 }

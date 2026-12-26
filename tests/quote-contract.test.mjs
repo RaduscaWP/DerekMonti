@@ -154,11 +154,16 @@ test('API keeps the honeypot response non-revealing and does not attempt deliver
 // Answers every call to Resend from `reply` and records what would have been sent.
 async function submitWithResend(t, reply, { env = {}, fields = {} } = {}) {
   const sent = [];
+  const stored = [];
   const settings = {
     RESEND_API_KEY: 're_test',
     MAIL_FROM_ADDRESS: undefined,
     QUOTE_ALERT_EMAIL: undefined,
     TURNSTILE_SECRET: undefined,
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+    KV_REST_API_URL: undefined,
+    KV_REST_API_TOKEN: undefined,
     ...env,
   };
   const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
@@ -172,6 +177,11 @@ async function submitWithResend(t, reply, { env = {}, fields = {} } = {}) {
   apply(settings);
   t.after(() => apply(previous));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).startsWith('https://redis.test')) {
+      stored.push(options.body);
+      const result = { result: 'OK' };
+      return Response.json(String(url).endsWith('/pipeline') ? [result] : result);
+    }
     assert.equal(String(url), 'https://api.resend.com/emails');
     const message = JSON.parse(options.body);
     sent.push(message);
@@ -181,7 +191,7 @@ async function submitWithResend(t, reply, { env = {}, fields = {} } = {}) {
   const logged = t.mock.method(console, 'error', () => {});
 
   const response = await invokeQuoteApi({ ...validRoundTrip, ...fields, formStartedAt: Date.now() - 2_000 });
-  return { response, sent, log: JSON.stringify(logged.mock.calls.map((call) => call.arguments)) };
+  return { response, sent, stored, log: JSON.stringify(logged.mock.calls.map((call) => call.arguments)) };
 }
 
 const accepted = () => ({ status: 200, body: { id: 'email-id' } });
@@ -258,6 +268,25 @@ test('API reports a refused advisor email and logs only the reference', async (t
   assert.equal(sent.length, 1);
   assert.match(log, /DM-[A-Z]{2}\d{4}/);
   assert.doesNotMatch(log, /ada@example\.com|Ada Traveler/);
+});
+
+test('API saves a request whose advisor email was refused', async (t) => {
+  const env = { KV_REST_API_URL: 'https://redis.test', KV_REST_API_TOKEN: 'token' };
+  const failed = await submitWithResend(t, refused, { env });
+  assert.equal(failed.response.statusCode, 502);
+  assert.equal(failed.stored.length, 1);
+  const [reference] = failed.sent[0].subject.match(/DM-[A-Z]{2}\d{4}/);
+  assert.ok(failed.stored[0].includes(`undelivered:${reference}`));
+  assert.match(failed.stored[0], /ada@example\.com/);
+  assert.match(failed.stored[0], /2592000/);
+  assert.match(failed.log, /"saved":true/);
+});
+
+test('API saves nothing when the advisor email is accepted', async (t) => {
+  const env = { KV_REST_API_URL: 'https://redis.test', KV_REST_API_TOKEN: 'token' };
+  const { response, stored } = await submitWithResend(t, accepted, { env });
+  assert.equal(response.statusCode, 200);
+  assert.equal(stored.length, 0);
 });
 
 test('API alerts the maintainer without traveler details when the advisor email is refused', async (t) => {

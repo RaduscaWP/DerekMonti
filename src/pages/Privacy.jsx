@@ -2,7 +2,7 @@ import { useRef } from 'react';
 import { contactConfig } from '../data/siteData.js';
 import { usePageMotion } from '../hooks/usePageMotion.js';
 
-const LAST_UPDATED = 'October 27, 2026';
+const LAST_UPDATED = 'December 26, 2026';
 
 export default function Privacy() {
   const pageRef = useRef(null);
@@ -83,8 +83,8 @@ export default function Privacy() {
               <strong>Cloudflare Turnstile</strong> &mdash; verifies the form when the integration is configured.
             </li>
             <li>
-              <strong>Upstash Redis</strong> &mdash; stores short-lived rate-limit counters when configured; otherwise
-              the API uses an in-memory fallback.
+              <strong>Upstash Redis</strong> &mdash; when configured, stores short-lived rate-limit counters and, only
+              if the email to me fails, a copy of your request so I can still answer it.
             </li>
             <li>
               <strong>{contactConfig.agency.name}</strong> &mdash; issues tickets and receives passenger details only
@@ -100,7 +100,8 @@ export default function Privacy() {
           <p>
             Email records of your requests stay in my inbox so I can follow up on your trip and on any booking made
             through it; you can ask me to delete them at any time, subject to records I must keep for a booking.
-            Rate-limit windows last ten minutes. Browser session storage normally lasts for the tab session and can
+            Rate-limit windows last ten minutes. A copy saved because the email to me failed is deleted automatically
+            after 30 days. Browser session storage normally lasts for the tab session and can
             be cleared through browser controls.
           </p>
 

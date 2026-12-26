@@ -24,7 +24,7 @@ Do not prefix this key with `VITE_`. Vite exposes `VITE_*` variables to the brow
 
 A change to these variables needs a new deployment.
 
-When the email to Derek is refused, the visitor sees an error with the WhatsApp and email buttons, and the runtime log holds the request's reference. If Resend received the message, the full request stays in Resend's Logs for as long as the plan keeps logs: filter by errors and look for the reference in the subject.
+When the email to Derek is refused, the visitor sees an error with the WhatsApp and email buttons, and the runtime log holds the request's reference. With Upstash Redis connected, the request is saved for 30 days under `undelivered:<reference>`, and the log line says `saved: true`. If Resend received the message, the full request also stays in Resend's Logs for as long as the plan keeps logs: filter by errors and look for the reference in the subject.
 
 ## Checks
 
