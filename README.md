@@ -26,6 +26,8 @@ A change to these variables needs a new deployment.
 
 When the email to Derek is refused, the visitor sees an error with the WhatsApp and email buttons, and the runtime log holds the request's reference. With Upstash Redis connected, the request is saved for 30 days under `undelivered:<reference>`, and the log line says `saved: true`. If Resend received the message, the full request also stays in Resend's Logs for as long as the plan keeps logs: filter by errors and look for the reference in the subject.
 
+`GET /api/storage-check` shows whether saving works: it writes a value that expires after a minute, reads it back, and answers `{"storage":"ok","undelivered":0}`. `undelivered` is the number of requests saved now (each drops out after 30 days, or when it is deleted); no reference or traveler detail is returned. To read them, open the project in Vercel, then Storage, the database, and its data browser, and filter by `undelivered:*`.
+
 ## Checks
 
 ```bash
