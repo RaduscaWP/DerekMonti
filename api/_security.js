@@ -71,6 +71,7 @@ export async function verifyTurnstile(token, req) {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body,
+      signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
       return { ok: false, reason: `verify-status-${res.status}` };

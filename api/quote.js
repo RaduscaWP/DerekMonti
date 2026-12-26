@@ -1,10 +1,11 @@
 // SECURITY: RESEND_API_KEY is server-only. Never expose it to the client.
 // Use .env for local development and Vercel Sensitive Environment Variables in production.
 
-import { Resend } from 'resend';
+import { alertMaintainer } from './_alert.js';
 import { ensureEnv } from './_loadEnv.js';
 import { renderConfirmationHtml, renderConfirmationSubject, renderConfirmationText } from './_confirmationTemplate.js';
 import { renderTicketHtml, generateReference, todayFormatted } from './_emailTemplate.js';
+import { sanitizeLogError, sendEmail } from './_mail.js';
 import { checkRateLimit, verifyTurnstile } from './_security.js';
 import { saveUndelivered } from './_undelivered.js';
 import {
@@ -28,58 +29,16 @@ const DEREK_EMAIL = 'Derek@travelbusinessclass.com';
 // The sender's domain must be verified in Resend. Until it is, Resend refuses every
 // message with a 403 validation_error and no request reaches the advisor.
 const DEFAULT_FROM_ADDRESS = 'Derek Monti <quotes@flywithderek.com>';
-// Resend's shared test sender. It needs no verified domain but only delivers to the
-// Resend account's own address, so it is used for the failure alert and nothing else.
-const ALERT_FROM_ADDRESS = 'Fly with Derek alerts <onboarding@resend.dev>';
+// Turnstile answers that a visitor or a bot causes. Any other one means that the check
+// itself is broken and turns everyone away.
+const VISITOR_CHECK_REASONS = /missing-token|missing-input-response|invalid-input-response|timeout-or-duplicate/;
 const MAX_BODY_BYTES = 12 * 1024;
 const MAX_FORM_AGE_MS = 24 * 60 * 60 * 1000;
 const MIN_FORM_AGE_MS = 800;
 
-function sanitizeLogError(error) {
-  if (!error) return { category: 'email-service-error' };
-  return {
-    name: error.name,
-    code: error.code,
-    statusCode: error.statusCode,
-  };
-}
-
-// Resolves to null when Resend accepted the message, otherwise to the error.
-async function sendEmail(resend, message) {
-  try {
-    const { data, error } = await resend.emails.send(message);
-    return error || (data ? null : { name: 'empty_response' });
-  } catch (error) {
-    return error || { name: 'unknown_error' };
-  }
-}
-
-// Tells the site's maintainer that a request did not reach Derek, without any traveler
-// details: the full message is kept in Resend's Logs under the same reference.
-async function sendFailureAlert(resend, reference, reason) {
-  const to = process.env.QUOTE_ALERT_EMAIL?.trim();
-  if (!to) return;
-
-  const alertError = await sendEmail(resend, {
-    from: ALERT_FROM_ADDRESS,
-    to: [to],
-    subject: `Quote request ${reference} did not reach Derek`,
-    text: [
-      `Resend refused the email to Derek for request ${reference}.`,
-      `Error: ${reason.name || 'unknown'} (status ${reason.statusCode || 'not given'}).`,
-      '',
-      'The visitor saw an error with the WhatsApp and email buttons.',
-      'To recover the request, open Logs in Resend, filter by errors and look for this reference in the subject.',
-      'If the status is 403, check that the domain is still verified under Domains.',
-    ].join('\n'),
-  });
-  if (alertError) {
-    console.error('Failure alert not sent:', { reference, ...sanitizeLogError(alertError) });
-  }
-}
-
 function cleanText(value, max, { multiline = false } = {}) {
-  let text = String(value ?? '')
+  // The form only sends plain values. An object here comes from a hand-made request.
+  let text = String((typeof value === 'object' ? '' : value) ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '');
@@ -107,8 +66,8 @@ function normalizeStrictOption(value, options, normalizer, legacyValues = []) {
 }
 
 function normalizeFields(raw) {
-  const travelers = Number(String(raw.travelers ?? ''));
-  const formStartedAt = Number(raw.formStartedAt);
+  const travelers = Number(cleanText(raw.travelers, 10));
+  const formStartedAt = Number(cleanText(raw.formStartedAt, 20));
 
   return {
     tripType: normalizeStrictOption(
@@ -249,7 +208,7 @@ async function readJsonBody(req) {
   });
 }
 
-export default async function handler(req, res) {
+async function handleQuote(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed' });
@@ -293,6 +252,9 @@ export default async function handler(req, res) {
   const turnstileResult = await verifyTurnstile(rawFields?.turnstileToken, req);
   if (!turnstileResult.ok) {
     console.warn('[api/quote] turnstile rejected:', turnstileResult.reason);
+    if (!VISITOR_CHECK_REASONS.test(turnstileResult.reason)) {
+      alertMaintainer('human-check', { reason: { name: turnstileResult.reason } });
+    }
     return res.status(400).json({
       error: 'Human verification could not be completed. Reload the page and try again.',
       fieldErrors: { turnstile: 'Complete the human-verification challenge again.' },
@@ -300,19 +262,10 @@ export default async function handler(req, res) {
   }
 
   ensureEnv();
-  const apiKey = process.env.RESEND_API_KEY;
-  if (!apiKey) {
-    console.error('[api/quote] transactional email is not configured');
-    return res.status(500).json({
-      error: 'Email delivery is unavailable right now. Use WhatsApp or email Derek directly.',
-    });
-  }
-
-  const resend = new Resend(apiKey);
   const from = process.env.MAIL_FROM_ADDRESS?.trim() || DEFAULT_FROM_ADDRESS;
   const route = routeSummary(fields);
 
-  const advisorError = await sendEmail(resend, {
+  const advisorError = await sendEmail({
     from,
     to: [DEREK_EMAIL],
     replyTo: fields.email,
@@ -327,13 +280,13 @@ export default async function handler(req, res) {
     const reason = sanitizeLogError(advisorError);
     const saved = await saveUndelivered(fields, meta);
     console.error('Advisor notification failed:', { reference: meta.reference, saved, ...reason });
-    await sendFailureAlert(resend, meta.reference, reason);
+    alertMaintainer(saved ? 'request-saved' : 'request-lost', { reference: meta.reference, reason });
     return res.status(502).json({
       error: 'The request could not be delivered. Your entries have been kept; please try again or contact Derek directly.',
     });
   }
 
-  const confirmationError = await sendEmail(resend, {
+  const confirmationError = await sendEmail({
     from,
     to: [fields.email],
     replyTo: DEREK_EMAIL,
@@ -343,11 +296,24 @@ export default async function handler(req, res) {
   });
   const confirmationSent = !confirmationError;
   if (confirmationError) {
-    console.error('Customer confirmation failed:', {
-      reference: meta.reference,
-      ...sanitizeLogError(confirmationError),
-    });
+    const reason = sanitizeLogError(confirmationError);
+    console.error('Customer confirmation failed:', { reference: meta.reference, ...reason });
+    alertMaintainer('confirmation', { reference: meta.reference, reason });
   }
 
   return res.status(200).json({ ok: true, reference: meta.reference, confirmationSent });
+}
+
+export default async function handler(req, res) {
+  try {
+    return await handleQuote(req, res);
+  } catch (error) {
+    const where = String(error?.stack || '').split('\n').filter((line) => /^\s+at /.test(line)).slice(0, 3);
+    console.error('[api/quote] crashed:', { name: error?.name, where });
+    alertMaintainer('crash', { reason: { name: error?.name } });
+    if (res.headersSent) return undefined;
+    return res.status(500).json({
+      error: 'The request could not be delivered. Your entries have been kept; please try again or contact Derek directly.',
+    });
+  }
 }

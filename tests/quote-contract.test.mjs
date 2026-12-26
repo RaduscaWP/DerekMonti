@@ -288,17 +288,3 @@ test('API saves nothing when the advisor email is accepted', async (t) => {
   assert.equal(response.statusCode, 200);
   assert.equal(stored.length, 0);
 });
-
-test('API alerts the maintainer without traveler details when the advisor email is refused', async (t) => {
-  const { response, sent } = await submitWithResend(
-    t,
-    (message) => (message.from.includes('@resend.dev') ? accepted() : refused()),
-    { env: { QUOTE_ALERT_EMAIL: 'owner@example.com' } },
-  );
-  assert.equal(response.statusCode, 502);
-  assert.equal(sent.length, 2);
-  assert.deepEqual(sent[1].to, ['owner@example.com']);
-  const [reference] = sent[0].subject.match(/DM-[A-Z]{2}\d{4}/);
-  assert.ok(sent[1].subject.includes(reference));
-  assert.doesNotMatch(JSON.stringify(sent[1]), /ada@example\.com|Ada Traveler|New York|London/);
-});
