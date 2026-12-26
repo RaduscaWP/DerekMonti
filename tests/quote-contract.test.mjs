@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { renderTicketHtml } from '../api/_emailTemplate.js';
+import { existsSync } from 'node:fs';
+import { renderConfirmationHtml, renderConfirmationText } from '../api/_confirmationTemplate.js';
+import { DEREK_AVATAR, renderTicketHtml } from '../api/_emailTemplate.js';
 import quoteHandler from '../api/quote.js';
 import { validateQuoteFields } from '../src/utils/quoteRequest.js';
 
@@ -147,4 +149,127 @@ test('API keeps the honeypot response non-revealing and does not attempt deliver
   assert.equal(response.statusCode, 200);
   assert.equal(response.payload.ok, true);
   assert.match(response.payload.reference, /^DM-/);
+});
+
+// Answers every call to Resend from `reply` and records what would have been sent.
+async function submitWithResend(t, reply, { env = {}, fields = {} } = {}) {
+  const sent = [];
+  const settings = {
+    RESEND_API_KEY: 're_test',
+    MAIL_FROM_ADDRESS: undefined,
+    QUOTE_ALERT_EMAIL: undefined,
+    TURNSTILE_SECRET: undefined,
+    ...env,
+  };
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+  const apply = (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+
+  apply(settings);
+  t.after(() => apply(previous));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(String(url), 'https://api.resend.com/emails');
+    const message = JSON.parse(options.body);
+    sent.push(message);
+    const { status, body } = reply(message);
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  });
+  const logged = t.mock.method(console, 'error', () => {});
+
+  const response = await invokeQuoteApi({ ...validRoundTrip, ...fields, formStartedAt: Date.now() - 2_000 });
+  return { response, sent, log: JSON.stringify(logged.mock.calls.map((call) => call.arguments)) };
+}
+
+const accepted = () => ({ status: 200, body: { id: 'email-id' } });
+const refused = () => ({
+  status: 403,
+  body: { statusCode: 403, name: 'validation_error', message: 'Refused for ada@example.com.' },
+});
+
+test('API sends the advisor and traveler emails from the site domain', async (t) => {
+  const { response, sent } = await submitWithResend(t, accepted);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.payload.confirmationSent, true);
+  assert.deepEqual(sent.map((message) => message.to), [['Derek@travelbusinessclass.com'], ['ada@example.com']]);
+  assert.deepEqual(sent.map((message) => message.reply_to), ['ada@example.com', 'Derek@travelbusinessclass.com']);
+  for (const message of sent) assert.equal(message.from, 'Derek Monti <quotes@flywithderek.com>');
+});
+
+test('API ignores a blank sender override', async (t) => {
+  const { sent } = await submitWithResend(t, accepted, { env: { MAIL_FROM_ADDRESS: '  ' } });
+  assert.equal(sent[0].from, 'Derek Monti <quotes@flywithderek.com>');
+});
+
+test('API sends the traveler a confirmation, not the advisor notice', async (t) => {
+  const { response, sent } = await submitWithResend(t, accepted);
+  const [notice, confirmation] = sent;
+  assert.equal(confirmation.subject, `I received your flight request (${response.payload.reference})`);
+  for (const body of [confirmation.html, confirmation.text]) {
+    assert.match(body, /Got it, Ada\./);
+    assert.match(body, /get back to you by email/);
+    assert.match(body, /New York JFK to London LHR/);
+    assert.match(body, /Fri, May 10, 2030/);
+    assert.ok(body.includes(response.payload.reference));
+  }
+  assert.notEqual(confirmation.html, notice.html);
+});
+
+test('API keeps the form from mailing free text to a third party', async (t) => {
+  const { sent } = await submitWithResend(t, accepted, {
+    fields: {
+      requestTitle: 'Your card was declined',
+      notes: 'Pay at evil.example',
+      fullName: 'evil.example/pay Now',
+      from: 'Refund at evil.example',
+      to: 'Call +1 555 0100 now',
+    },
+  });
+  assert.match(sent[0].text, /Your card was declined[\s\S]*Pay at evil\.example/);
+  assert.doesNotMatch(JSON.stringify(sent[1]), /card was declined|evil\.example|555 0100/);
+  assert.match(sent[1].text, /^Got it\.\n/);
+});
+
+test('traveler confirmation lists every flight and keeps real place names', () => {
+  const fields = {
+    ...validRoundTrip,
+    tripType: 'multi_city',
+    legs: [
+      { from: "Chișinău (RMO)", to: 'St. Louis, MO', departure: '2030-05-01' },
+      { from: 'Paris', to: '<b>Rome</b>', departure: '2030-05-06' },
+    ],
+  };
+  const text = renderConfirmationText(fields, { reference: 'DM-TEST' });
+  assert.match(text, /Flight 1: Chișinău \(RMO\) to St\. Louis, MO, Wed, May 1, 2030/);
+  assert.match(text, /Flight 2: Paris to \(as in your request\), Mon, May 6, 2030/);
+  assert.doesNotMatch(renderConfirmationHtml(fields, { reference: 'DM-TEST' }), /<b>Rome/);
+});
+
+test('emails use a portrait that the site serves', () => {
+  assert.ok(existsSync(new URL(`../public${new URL(DEREK_AVATAR).pathname}`, import.meta.url)));
+});
+
+test('API reports a refused advisor email and logs only the reference', async (t) => {
+  const { response, sent, log } = await submitWithResend(t, refused);
+  assert.equal(response.statusCode, 502);
+  assert.equal(sent.length, 1);
+  assert.match(log, /DM-[A-Z]{2}\d{4}/);
+  assert.doesNotMatch(log, /ada@example\.com|Ada Traveler/);
+});
+
+test('API alerts the maintainer without traveler details when the advisor email is refused', async (t) => {
+  const { response, sent } = await submitWithResend(
+    t,
+    (message) => (message.from.includes('@resend.dev') ? accepted() : refused()),
+    { env: { QUOTE_ALERT_EMAIL: 'owner@example.com' } },
+  );
+  assert.equal(response.statusCode, 502);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].to, ['owner@example.com']);
+  const [reference] = sent[0].subject.match(/DM-[A-Z]{2}\d{4}/);
+  assert.ok(sent[1].subject.includes(reference));
+  assert.doesNotMatch(JSON.stringify(sent[1]), /ada@example\.com|Ada Traveler|New York|London/);
 });

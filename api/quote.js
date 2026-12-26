@@ -3,7 +3,8 @@
 
 import { Resend } from 'resend';
 import { ensureEnv } from './_loadEnv.js';
-import { renderTicketHtml, renderTicketSubject, generateReference, todayFormatted } from './_emailTemplate.js';
+import { renderConfirmationHtml, renderConfirmationSubject, renderConfirmationText } from './_confirmationTemplate.js';
+import { renderTicketHtml, generateReference, todayFormatted } from './_emailTemplate.js';
 import { checkRateLimit, verifyTurnstile } from './_security.js';
 import {
   CABIN_OPTIONS,
@@ -23,7 +24,12 @@ import {
 } from '../src/utils/quoteRequest.js';
 
 const DEREK_EMAIL = 'Derek@travelbusinessclass.com';
-const FROM_ADDRESS = process.env.MAIL_FROM_ADDRESS || 'Derek Monti <onboarding@resend.dev>';
+// The sender's domain must be verified in Resend. Until it is, Resend refuses every
+// message with a 403 validation_error and no request reaches the advisor.
+const DEFAULT_FROM_ADDRESS = 'Derek Monti <quotes@flywithderek.com>';
+// Resend's shared test sender. It needs no verified domain but only delivers to the
+// Resend account's own address, so it is used for the failure alert and nothing else.
+const ALERT_FROM_ADDRESS = 'Fly with Derek alerts <onboarding@resend.dev>';
 const MAX_BODY_BYTES = 12 * 1024;
 const MAX_FORM_AGE_MS = 24 * 60 * 60 * 1000;
 const MIN_FORM_AGE_MS = 800;
@@ -37,11 +43,45 @@ function sanitizeLogError(error) {
   };
 }
 
+// Resolves to null when Resend accepted the message, otherwise to the error.
+async function sendEmail(resend, message) {
+  try {
+    const { data, error } = await resend.emails.send(message);
+    return error || (data ? null : { name: 'empty_response' });
+  } catch (error) {
+    return error || { name: 'unknown_error' };
+  }
+}
+
+// Tells the site's maintainer that a request did not reach Derek, without any traveler
+// details: the full message is kept in Resend's Logs under the same reference.
+async function sendFailureAlert(resend, reference, reason) {
+  const to = process.env.QUOTE_ALERT_EMAIL?.trim();
+  if (!to) return;
+
+  const alertError = await sendEmail(resend, {
+    from: ALERT_FROM_ADDRESS,
+    to: [to],
+    subject: `Quote request ${reference} did not reach Derek`,
+    text: [
+      `Resend refused the email to Derek for request ${reference}.`,
+      `Error: ${reason.name || 'unknown'} (status ${reason.statusCode || 'not given'}).`,
+      '',
+      'The visitor saw an error with the WhatsApp and email buttons.',
+      'To recover the request, open Logs in Resend, filter by errors and look for this reference in the subject.',
+      'If the status is 403, check that the domain is still verified under Domains.',
+    ].join('\n'),
+  });
+  if (alertError) {
+    console.error('Failure alert not sent:', { reference, ...sanitizeLogError(alertError) });
+  }
+}
+
 function cleanText(value, max, { multiline = false } = {}) {
   let text = String(value ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '');
 
   text = multiline
     ? text.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
@@ -268,52 +308,43 @@ export default async function handler(req, res) {
   }
 
   const resend = new Resend(apiKey);
-  const subject = renderTicketSubject(fields, meta);
-  const html = renderTicketHtml(fields, meta);
-  const plain = buildPlainSummary(fields, meta);
+  const from = process.env.MAIL_FROM_ADDRESS?.trim() || DEFAULT_FROM_ADDRESS;
   const route = routeSummary(fields);
 
-  let derekResult;
-  try {
-    derekResult = await resend.emails.send({
-      from: FROM_ADDRESS,
-      to: [DEREK_EMAIL],
-      replyTo: fields.email,
-      subject: `[NEW QUOTE] ${meta.reference} - ${route.from} to ${route.to}`,
-      html,
-      text: plain,
-    });
-  } catch (error) {
-    console.error('Advisor notification failed:', sanitizeLogError(error));
+  const advisorError = await sendEmail(resend, {
+    from,
+    to: [DEREK_EMAIL],
+    replyTo: fields.email,
+    subject: `[NEW QUOTE] ${meta.reference} - ${route.from} to ${route.to}`,
+    html: renderTicketHtml(fields, meta),
+    text: buildPlainSummary(fields, meta),
+  });
+
+  if (advisorError) {
+    // The reference is in the subject of the refused message, so the request can be found
+    // in Resend's Logs. No traveler details are written to the runtime log.
+    const reason = sanitizeLogError(advisorError);
+    console.error('Advisor notification failed:', { reference: meta.reference, ...reason });
+    await sendFailureAlert(resend, meta.reference, reason);
     return res.status(502).json({
       error: 'The request could not be delivered. Your entries have been kept; please try again or contact Derek directly.',
     });
   }
 
-  if (derekResult.error) {
-    console.error('Advisor notification failed:', sanitizeLogError(derekResult.error));
-    return res.status(502).json({
-      error: 'The request could not be delivered. Your entries have been kept; please try again or contact Derek directly.',
+  const confirmationError = await sendEmail(resend, {
+    from,
+    to: [fields.email],
+    replyTo: DEREK_EMAIL,
+    subject: renderConfirmationSubject(meta),
+    html: renderConfirmationHtml(fields, meta),
+    text: renderConfirmationText(fields, meta),
+  });
+  const confirmationSent = !confirmationError;
+  if (confirmationError) {
+    console.error('Customer confirmation failed:', {
+      reference: meta.reference,
+      ...sanitizeLogError(confirmationError),
     });
-  }
-
-  let confirmationSent = true;
-  try {
-    const customerResult = await resend.emails.send({
-      from: FROM_ADDRESS,
-      to: [fields.email],
-      replyTo: DEREK_EMAIL,
-      subject,
-      html,
-      text: plain,
-    });
-    if (customerResult.error) {
-      confirmationSent = false;
-      console.error('Customer confirmation failed:', sanitizeLogError(customerResult.error));
-    }
-  } catch (error) {
-    confirmationSent = false;
-    console.error('Customer confirmation failed:', sanitizeLogError(error));
   }
 
   return res.status(200).json({ ok: true, reference: meta.reference, confirmationSent });

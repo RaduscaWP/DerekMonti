@@ -10,7 +10,7 @@ import {
 const DEREK_PHONE = '+1 (786) 706-4828';
 const DEREK_EMAIL = 'Derek@travelbusinessclass.com';
 const SITE_URL = process.env.PUBLIC_SITE_URL || 'https://www.flywithderek.com';
-const DEREK_AVATAR = `${SITE_URL}/images/DMphoto.jpg`;
+const DEREK_AVATAR = `${SITE_URL}/images/derek-monti-email.jpg`;
 const WHATSAPP_BASE = 'https://wa.me/17867064828';
 
 const escapeMap = {
@@ -223,13 +223,13 @@ function renderTicketHtml(fields, meta) {
 </html>`;
 }
 
-function renderTicketSubject(fields, meta) {
-  const { legs } = routeDetails(fields);
-  const first = legs[0] || {};
-  const last = legs[legs.length - 1] || {};
-  const from = first.from || fields.from || 'Origin';
-  const to = last.to || fields.to || 'Destination';
-  return `${fields.requestTitle || 'Premium Flight Review Request'} ${meta.reference} - ${from} to ${to}`;
-}
-
-export { renderTicketHtml, renderTicketSubject, generateReference, todayFormatted };
+export {
+  DEREK_AVATAR,
+  DEREK_PHONE,
+  WHATSAPP_BASE,
+  escape,
+  formatDateShort,
+  generateReference,
+  renderTicketHtml,
+  todayFormatted,
+};
